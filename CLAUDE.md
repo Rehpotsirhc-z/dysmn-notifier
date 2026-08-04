@@ -13,15 +13,15 @@ Everything lives in `main.py`. The flow in `main()`:
 1. Get an **anonymous web access token** the way `open.spotify.com` does (`get_web_access_token`) — no developer API key and no login. It signs the request with a TOTP (`compute_totp`) and hits `https://open.spotify.com/api/token`.
 2. Fetch the artist's full discography (`get_all_artist_albums`) via Spotify's **internal pathfinder GraphQL API** (`api-partner.spotify.com`, `queryArtistDiscographyAll`), paginating by offset. Each release node is normalized by `parse_release` into the public-Web-API object shape (`id`, `name`, `album_type`, `release_date`, `external_urls`) so the rest of the code is source-agnostic.
 3. Diff against `known_album_ids.txt` to find releases whose IDs aren't yet known.
-4. Notify Discord (`send_discord_notification`) and then overwrite the known-IDs file with the current full set.
+4. Notify Discord (`send_discord_notification`) for any IDs not already known, then **merge** the fetched IDs into the known-IDs file (`known ∪ fetched`) — the known set only ever grows (see below).
 
 **Why pathfinder and not the public developer API:** the documented `GET /v1/artists/{id}/albums` endpoint is served from a catalog index that lags brand-new releases by many hours (observed ~16h for one release). The pathfinder backend is what the web player renders, so it reflects a release as soon as you can see it in the web UI — which is the whole point of this bot. Tradeoff: it's unofficial and depends on the rotating constants below.
 
 **First-run behavior is deliberate and important:** if `known_album_ids.txt` does not exist, `load_known_ids()` returns `None`. The script then seeds the file with all current releases and sends **no** notification — this prevents a flood of alerts for the entire back catalog on first launch. Only an existing-but-changed file triggers notifications. Preserve this `None`-vs-empty-set distinction in any refactor.
 
-**Empty/short-result guard:** because the data source is unofficial, `main()` bails (no notify, no save) if the fetch fails, returns nothing, or returns *fewer* albums than are already known. This stops a transient API blip from wiping state or spamming false "new release" alerts.
+**Accumulating baseline (the known set only ever grows):** each run saves `known ∪ fetched`, never the bare fetch. New releases are detected purely by ID (an ID not yet in the set), so a release *disappearing* from the catalog — a real takedown, or a region/pagination hiccup that returns *fewer* albums — can neither wipe state nor deadlock the bot, and a later-reappearing album won't re-alert. The only remaining sanity guard: `main()` bails on an **empty** fetch (no notify, no save) so a total failure can't seed an empty file on first run. (This replaced an earlier `fetched < known ⇒ skip` guard that *permanently* deadlocked the bot the moment two releases were pulled from the NZ catalog — the count could never climb back to the saved total, so no new release would ever be detected again.)
 
-State is a flat newline-delimited list of Spotify album IDs in `known_album_ids.txt` (gitignored, mounted as a Docker volume so it survives container restarts).
+State is a flat newline-delimited list of Spotify album IDs in `known_album_ids.txt` (gitignored, mounted as a Docker volume so it survives container restarts). It is the union of every ID ever seen, so it can outgrow the current live discography — that's intended.
 
 ## Rotating constants (the maintenance points)
 

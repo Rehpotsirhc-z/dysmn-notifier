@@ -143,10 +143,10 @@ def load_known_ids():
         return {line.strip() for line in f if line.strip()}
 
 
-def save_known_ids(albums):
+def save_known_ids(album_ids):
     with open(KNOWN_IDS_FILE, "w") as f:
-        for album in albums:
-            f.write(album["id"] + "\n")
+        for album_id in sorted(album_ids):
+            f.write(album_id + "\n")
 
 
 def send_discord_notification(webhook_url, new_releases):
@@ -179,9 +179,10 @@ def main():
 
     print(f"Total releases fetched: {len(albums)}")
 
-    # An empty / short result means a bad fetch, not that releases were deleted.
-    if not albums or (known_ids is not None and len(albums) < len(known_ids)):
-        print(f"\n⚠️  Implausible result ({len(albums)} vs {len(known_ids or [])} known) – skipping.")
+    # An empty result means a bad fetch (the source is unofficial), not that the
+    # artist deleted their whole catalogue — bail so we never seed an empty file.
+    if not albums:
+        print("\n⚠️  Empty result from Spotify backend – skipping (state left unchanged).")
         return
 
     albums_sorted = sorted(albums, key=lambda a: a["release_date"], reverse=True)
@@ -189,8 +190,10 @@ def main():
     for a in albums_sorted[:10]:
         print(f"- {a['name']} ({a['album_type']}) – {a['release_date']} {a['external_urls']['spotify']}")
 
+    fetched_ids = {a["id"] for a in albums}
+
     if known_ids is None:
-        save_known_ids(albums)
+        save_known_ids(fetched_ids)
         print("\nNo previous known IDs found. Initialised known_album_ids.txt with current releases.")
         print("No notifications sent this time – future runs will detect new releases.")
         return
@@ -207,7 +210,12 @@ def main():
     else:
         print(f"\nNo new releases – total known IDs: {len(known_ids)}.")
 
-    save_known_ids(albums)
+    # Accumulate: the known set only ever grows (known ∪ fetched), never the bare
+    # fetch. A release vanishing from the catalogue (takedown, region shuffle) or a
+    # short/truncated fetch therefore can't shrink the baseline — which is what used
+    # to deadlock the bot forever once the fetched count dropped below known. New
+    # releases are detected by ID, so a reappearing album won't re-alert either.
+    save_known_ids(known_ids | fetched_ids)
 
 
 if __name__ == "__main__":
