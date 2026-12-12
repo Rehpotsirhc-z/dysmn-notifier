@@ -149,11 +149,20 @@ def save_known_ids(album_ids):
             f.write(album_id + "\n")
 
 
+ROLE_ID = "1546342118195462197"
+
+
 def send_discord_notification(webhook_url, new_releases):
-    message = "**New releases found!**\n"
+    message = f"<@&{ROLE_ID}> **New releases found!**\n"
     for a in new_releases:
         message += f"- [{a['name']}]({a['external_urls']['spotify']}) ({a['album_type']}) – {a['release_date']}\n"
-    requests.post(webhook_url, json={"content": message})
+    requests.post(
+        webhook_url,
+        json={
+            "content": message,
+            "allowed_mentions": {"roles": [ROLE_ID]},
+        },
+    )
 
 
 def main():
