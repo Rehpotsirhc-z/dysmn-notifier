@@ -22,6 +22,8 @@ services:
       - WIREGUARD_MTU=1500
       - SERVER_COUNTRIES=${SERVER_COUNTRIES}
       - SERVER_CITIES=${SERVER_CITIES}
+      # Lets the notifier look at Spotify from New Zealand (port 8888, internal only).
+      - HTTPPROXY=on
       - TZ=Pacific/Auckland
 
     volumes:
@@ -47,7 +49,10 @@ services:
     restart: unless-stopped
     working_dir: /app
 
-    network_mode: "service:gluetun-dysmn"
+    # On the normal connection, not inside the VPN: it watches from both regions,
+    # and a VPN outage cannot take it down.
+    networks:
+      - dysmn
 
     depends_on:
       gluetun-dysmn:
@@ -56,12 +61,16 @@ services:
     environment:
       - SPOTIFY_ARTIST_ID=${ARTIST_ID}
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
-      - TZ=Pacific/Auckland
-      - PUID=1000
-      - PGID=1000
-
+      - NZ_PROXY=http://gluetun-dysmn:8888
+      - ARTIST_NAME=${ARTIST_NAME:-Dysmn}
+      # Set any of these to empty in .env to stop watching that place.
+      - YOUTUBE_CHANNEL_ID=${YOUTUBE_CHANNEL_ID-UCBdxXQRUwjfiL0SfVyhkauw}
+      - DEEZER_ARTIST_ID=${DEEZER_ARTIST_ID-280413971}
+      - ITUNES_ARTIST_ID=${ITUNES_ARTIST_ID-1766557987}
     volumes:
-      - ./known_album_ids.txt:/app/known_album_ids.txt
+      - ./data:/app/data
+      # The old bot's list, imported once on first start.
+      - ./known_album_ids.txt:/app/known_album_ids.txt:ro
 
 networks:
   dysmn:

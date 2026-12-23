@@ -4,66 +4,60 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A single-file Python script (`main.py`) that checks a Spotify artist's full discography and posts a Discord webhook message when new releases appear. It is designed to run as a cron job inside Docker, hourly.
+An always-running Python bot that watches one artist (Dysmn) and pings a Discord role the moment a release appears. It polls several places in parallel, every few seconds; whichever sees a release first sends the alert. There is no cron and no Spotify API key.
 
-## Architecture
+## Files
 
-Everything lives in `main.py`. The flow in `main()`:
+- `main.py` - `Watcher` (what is new, what to send), `Health` (outage warnings), `poll_forever` (one thread per source), `--dry-run` and `--replay`.
+- `spotify.py` - `SpotifyClient`: anonymous web-player token, self-refreshing constants, the three Spotify sources, album metadata.
+- `stores.py` - YouTube, Deezer and Apple Music feeds, and `normalise_title` for matching songs between them.
+- `state.py` - what has been announced (`data/state.json`, written atomically).
+- `notify.py` - Discord delivery with retries, message splitting and edits.
+- `bench.py` - measures how quickly each Spotify source shows other artists' real releases.
 
-1. Get an **anonymous web access token** the way `open.spotify.com` does (`get_web_access_token`) — no developer API key and no login. It signs the request with a TOTP (`compute_totp`) and hits `https://open.spotify.com/api/token`.
-2. Fetch the artist's full discography (`get_all_artist_albums`) via Spotify's **internal pathfinder GraphQL API** (`api-partner.spotify.com`, `queryArtistDiscographyAll`), paginating by offset. Each release node is normalized by `parse_release` into the public-Web-API object shape (`id`, `name`, `album_type`, `release_date`, `external_urls`) so the rest of the code is source-agnostic.
-3. Diff against `known_album_ids.txt` to find releases whose IDs aren't yet known.
-4. Notify Discord (`send_discord_notification`) for any IDs not already known, then **merge** the fetched IDs into the known-IDs file (`known ∪ fetched`) — the known set only ever grows (see below).
+## Sources
 
-**Why pathfinder and not the public developer API:** the documented `GET /v1/artists/{id}/albums` endpoint is served from a catalog index that lags brand-new releases by many hours (observed ~16h for one release). The pathfinder backend is what the web player renders, so it reflects a release as soon as you can see it in the web UI — which is the whole point of this bot. Tradeoff: it's unofficial and depends on the rotating constants below.
+Spotify is polled from the server's own connection (`direct`) and through the gluetun VPN's HTTP proxy (`NZ`, set by `NZ_PROXY`).
 
-**First-run behavior is deliberate and important:** if `known_album_ids.txt` does not exist, `load_known_ids()` returns `None`. The script then seeds the file with all current releases and sends **no** notification — this prevents a flood of alerts for the entire back catalog on first launch. Only an existing-but-changed file triggers notifications. Preserve this `None`-vs-empty-set distinction in any refactor.
+- **metadata** (5s) - `spclient.wg.spotify.com/metadata/4/artist/{gid}`. Ids only, supports ETag/304. **Not region-filtered**: from the US it already lists songs that are only live in NZ.
+- **discography** (15s) - pathfinder `queryArtistDiscographyAll`, what the web player shows. Region-filtered.
+- **search** (15s) - pathfinder `searchAlbums` with `artist:"Dysmn" tag:new`. Region-filtered, and partial, so it never seeds the baseline.
+- **YouTube / Deezer / Apple Music** - alert if a song title appears there before Spotify. The Spotify link then follows without a second ping (`state.pending`).
 
-**Accumulating baseline (the known set only ever grows):** each run saves `known ∪ fetched`, never the bare fetch. New releases are detected purely by ID (an ID not yet in the set), so a release *disappearing* from the catalog — a real takedown, or a region/pagination hiccup that returns *fewer* albums — can neither wipe state nor deadlock the bot, and a later-reappearing album won't re-alert. The only remaining sanity guard: `main()` bails on an **empty** fetch (no notify, no save) so a total failure can't seed an empty file on first run. (This replaced an earlier `fetched < known ⇒ skip` guard that *permanently* deadlocked the bot the moment two releases were pulled from the NZ catalog — the count could never climb back to the saved total, so no new release would ever be detected again.)
+## Facts about release timing (measured December 2026)
 
-State is a flat newline-delimited list of Spotify album IDs in `known_album_ids.txt` (gitignored, mounted as a Docker volume so it survives container restarts). It is the union of every ID ever seen, so it can outgrow the current live discography — that's intended.
+- Album metadata has `earliest_live_timestamp`: when Spotify put the album live, to the second. Undocumented; the meaning is inferred. Every alert logs it as a `TIMING` line, with the printed date and our own delay, so it is always clear whether the bot or the release was late.
+- The date printed on Spotify is chosen by the artist or distributor. It can be days before the song is really there (`Downcry`: printed Dec 10, live Dec 12 15:52 UTC).
+- Midnight releases go live at 11:00 UTC (NZ midnight in summer) and reach the Americas many hours later. Dysmn's releases since October 2026 are not like that: they go live everywhere at once, at any hour. Do not optimise for NZ midnight only.
 
-## Rotating constants (the maintenance points)
+## Rules to preserve
 
-Two constants near the top of `main.py` are scraped from the live web player and **Spotify rotates them**, which is what breaks this bot:
+- `state.spotify is None` (never seeded) and `{}` (seeded, empty) are different. The first full listing is saved **without alerting**, so the back catalogue never floods the channel.
+- The known set only grows. Listings shrink (takedowns, region differences), and that must neither re-alert nor block new releases.
+- Empty or failed fetches change nothing.
+- A release is marked as seen only **after** Discord accepts the message. If delivery fails, the next poll tries again.
+- A new Spotify ID pings even if the song is an old one re-uploaded. This is what the owner wants.
+- `known_album_ids.txt` is the previous bot's list, imported once if `data/state.json` does not exist. If more than 5 releases are missing from it, it was stale, and they are saved without alerting.
 
-- `TOTP_SECRET` / `TOTP_VER` — if the token request returns `400` with `"totpVerExpired"`, they're stale.
-- `DISCOGRAPHY_QUERY_HASH` — if pathfinder returns `"PersistedQueryNotFound"`, it's stale.
+## Rotating constants
 
-To refresh, pull the current web player JS and grep it:
+Spotify rotates the TOTP secret and the pathfinder query hashes. `SpotifyClient.refresh_constants` re-reads them from the live web player when a request fails because of them; the values in `spotify.py` are only fallbacks. If that stops working, the page layout changed:
 
-1. `GET https://open.spotify.com/` → find the `web-player.<hash>.js` bundle URL.
-2. In that JS, the secret/version live in an array like `[{secret:'…',version:61},…]` (highest version is current); the query hash is in `new …("queryArtistDiscographyAll","query","<64-hex-hash>")`.
-3. Note the TOTP secret is now a **string** XOR'd by char code (`ord(c) ^ (i%33+9)`), joined into a digit string whose UTF-8 bytes are the HMAC key (`compute_totp` already does this).
+- `open.spotify.com` -> `web-player.<hash>.js` contains `{secret:'...',version:61}`; the highest version is current.
+- Query hashes are in lazy chunks (`xpui-routes-artist`, `xpui-routes-search`), as `"<operation>","query","<64 hex>"`. Chunk URLs come from the id->name and id->hash maps in the main bundle.
 
 ## Configuration
 
-All config is via environment variables (read at module load in `main.py`):
+Environment variables: `SPOTIFY_ARTIST_ID` (compose maps it from `ARTIST_ID`), `DISCORD_WEBHOOK_URL` (unset: alerts are only logged), `NZ_PROXY`, `ARTIST_NAME`, `YOUTUBE_CHANNEL_ID`, `DEEZER_ARTIST_ID`, `ITUNES_ARTIST_ID` (empty: not watched), `DATA_DIR`. `.env` also holds the gluetun VPN settings. `CLIENT_ID` and `CLIENT_SECRET` are unused.
 
-- `SPOTIFY_ARTIST_ID` — the artist to watch
-- `DISCORD_WEBHOOK_URL` — if unset, the script runs but skips notifications
-
-No Spotify API key is needed (the bot uses the keyless web-player token flow). `docker-compose.yml` reads `ARTIST_ID` from `.env` and maps it to `SPOTIFY_ARTIST_ID`. A local `.env` (gitignored) supplies that plus the gluetun VPN vars; the old `CLIENT_ID`/`CLIENT_SECRET` entries are now unused.
-
-The bot egresses through the **Auckland (NZ) gluetun VPN**, so the anonymous token + NZ IP return the NZ regional catalog — matching what you'd see in the web UI through that VPN, where this artist's releases appear at NZ midnight.
-
-## Running
-
-Run locally (requires the env vars set):
+## Commands
 
 ```bash
-pip install requests
-python main.py
+python -m pytest tests                      # no network
+python main.py --dry-run                    # run for real, but only log alerts
+python main.py --replay ALBUM_ID --webhook URL   # push one existing release through the whole pipeline
+python bench.py run out.jsonl --hours 4     # then: python bench.py report out.jsonl
+docker compose up -d --build
 ```
 
-Run via Docker (the intended deployment):
-
-```bash
-docker compose up --build
-```
-
-The container traffic is routed through a **gluetun** ProtonVPN/WireGuard sidecar (`network_mode: "service:gluetun-dysmn"`), so the notifier has no direct network stack of its own — it depends on the gluetun container being up.
-
-## Scheduling
-
-There is no internal scheduler. The `Dockerfile` installs `cron` and registers a job that runs `main.py` at **1 minute past every hour**. To change the cadence, edit the cron line in the `Dockerfile`. Cron logs are redirected to PID 1's stdout so they surface via `docker logs`.
+`--replay` uses temporary state and never uses the configured webhook, but a `--webhook` pointing at the real channel does ping people.

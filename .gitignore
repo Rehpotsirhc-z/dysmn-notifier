@@ -1,4 +1,6 @@
 .env
 known_album_ids.txt
 gluetun-config
-/__pycache__/
+__pycache__/
+.pytest_cache/
+/data/
